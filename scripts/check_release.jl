@@ -26,7 +26,7 @@ elseif project["name"]=="PlungeKerr"
         startswith(source["url"],"https://github.com/") || error("Nonportable release source")
         source["rev"]=="v"*project["version"] || error("Release revision/version mismatch")
     end
-    for name in ("Teukolsky","ChebyshevLevin")
+    for name in ("Teukolsky","OscillatoryIntegrals")
         project["sources"][name]==release["sources"][name] || error("Dependency revision mismatch")
     end
 end
