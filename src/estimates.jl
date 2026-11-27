@@ -1,75 +1,70 @@
 """
+    IntegralEstimate
+
+An integral value with an absolute error estimate and the tolerance it was
+checked against. Subtypes record method-specific details. Estimates are
+diagnostics, not rigorous bounds.
+"""
+abstract type IntegralEstimate end
+
+tolerance_met(e::IntegralEstimate) = e.error_estimate <= e.tolerance
+
+"""
     LevinEstimate
 
-Result of a two-order convergence check. `value` is the higher-order integral;
-`low_value` is the lower-order integral. `error_estimate` is their absolute
-(complex-modulus) difference, and `tolerance` is
-`max(atol, rtol*abs(value))`. `tolerance_met` reports only whether this comparison
-passes: agreement between two orders is not a rigorous error bound.
-
-`low_order`, `high_order`, `low_solution`, and `high_solution` retain both
-polynomial degrees and auxiliary approximations for inspection.
+Two-order Levin estimate: `value` at `high_order`, `error_estimate =
+|value - low_value|`. `fallback_used` marks an estimate obtained from an
+alternate Levin formulation of the same integral.
 """
-struct LevinEstimate{V,L,E,T,S0<:LevinResult,S1<:LevinResult}
+struct LevinEstimate{V,S0,S1} <: IntegralEstimate
     value::V
-    low_value::L
-    error_estimate::E
-    tolerance::T
+    low_value::V
+    error_estimate::Float64
+    tolerance::Float64
     low_order::Int
     high_order::Int
     low_solution::S0
     high_solution::S1
-    tolerance_met::Bool
+    refinements::Int
+    fallback_used::Bool
 end
 
-"""
-    levin_estimate(problem; lower, upper, order=16, higher_order=2*order,
-                   rtol=1e-8, atol=0)
-    levin_estimate(problem, phase; order=16, higher_order=2*order,
-                   rtol=1e-8, atol=0)
-
-Independently solve at two polynomial degrees and reconstruct both integrals.
-Return a `LevinEstimate` using the higher-order value and
-`abs(high_value - low_value)` as an absolute error estimate.
-
-The keyword endpoint functionals have the same meaning as in
-`reconstruct_integral`; the positional phase form is for ordinary, unscaled
-Levin equations with finite endpoint phases. Reconstruction must return finite
-real or complex scalar values.
-
-Require `0 <= order < higher_order` and finite, nonnegative tolerances. A zero
-lower order is allowed with an explicitly positive `higher_order`. There is no
-automatic refinement: unmet tolerances return `tolerance_met == false`.
-Linear-solve failures propagate; no fallback or rank regularization is applied.
-
-This estimate measures agreement of the two discretizations only. It does not
-bound errors in input functions, endpoint limits, or ill-conditioned solves,
-and can underestimate error when both approximations share the same error.
-"""
-function levin_estimate(problem::LevinProblem; lower, upper,
-                        order::Integer=16, higher_order::Integer=2*order,
-                        rtol::Real=1e-8, atol::Real=0)
-    0 <= order < higher_order ||
-        throw(ArgumentError("Expected 0 <= order < higher_order."))
-    isfinite(rtol) && rtol >= 0 && isfinite(atol) && atol >= 0 ||
-        throw(ArgumentError("rtol and atol must be finite and nonnegative."))
-    low_order, high_order = Int(order), Int(higher_order)
-    low_solution = levin_solve(problem; order=low_order)
-    high_solution = levin_solve(problem; order=high_order)
-    low_value = reconstruct_integral(low_solution; lower, upper)
-    value = reconstruct_integral(high_solution; lower, upper)
-    all(v -> v isa Number && isfinite(v), (low_value,value)) ||
-        throw(ArgumentError("Endpoint reconstruction must yield finite scalar integrals."))
-    error_estimate = abs(value-low_value)
-    tolerance = max(atol,rtol*abs(value))
-    tolerance_met = isfinite(error_estimate) && isfinite(tolerance) && error_estimate <= tolerance
-    return LevinEstimate(value,low_value,error_estimate,tolerance,
-                         low_order,high_order,low_solution,high_solution,tolerance_met)
+"""QuadGK estimate; `refinements` counts reruns at a tighter absolute tolerance."""
+struct QuadGKEstimate{V} <: IntegralEstimate
+    value::V
+    error_estimate::Float64
+    tolerance::Float64
+    refinements::Int
 end
 
-function levin_estimate(problem::LevinProblem, phase; kwargs...)
-    left,right = problem.domain
-    return levin_estimate(problem;
-        lower=q->q(left)*exp(im*phase(left)),
-        upper=q->q(right)*exp(im*phase(right)), kwargs...)
+# Same estimate, checked against a different tolerance.
+retolerance(e::LevinEstimate, tol) = LevinEstimate(e.value, e.low_value, e.error_estimate, tol,
+    e.low_order, e.high_order, e.low_solution, e.high_solution, e.refinements, e.fallback_used)
+retolerance(e::QuadGKEstimate, tol) = QuadGKEstimate(e.value, e.error_estimate, tol, e.refinements)
+
+local_tolerance(value, rtol, atol) = Float64(max(atol, rtol * abs(value)))
+
+"""
+    levin_estimate(integral; order=16, higher_order=2order, rtol=1e-8, atol=0)
+
+Integrate at two polynomial degrees and use their difference as the error
+estimate, checked against `max(atol, rtol*|value|)`.
+"""
+function levin_estimate(integral::LevinIntegral; order::Integer=16, higher_order::Integer=2order,
+                        rtol::Real=1e-8, atol::Real=0,
+                        refinements::Integer=0, fallback_used::Bool=false)
+    0 <= order < higher_order || throw(ArgumentError("Expected 0 <= order < higher_order."))
+    low_value, low_solution = integrate(integral, order)
+    value, high_solution = integrate(integral, higher_order)
+    return LevinEstimate(value, low_value, Float64(abs(value - low_value)),
+        local_tolerance(value, rtol, atol), Int(order), Int(higher_order),
+        low_solution, high_solution, Int(refinements), fallback_used)
+end
+
+"""Double the degree, reusing the previous high-order solution as the comparison."""
+function refine_order(integral::LevinIntegral, e::LevinEstimate; rtol, atol)
+    order = 2e.high_order
+    value, solution = integrate(integral, order)
+    return LevinEstimate(value, e.value, Float64(abs(value - e.value)), local_tolerance(value, rtol, atol),
+        e.high_order, order, e.high_solution, solution, e.refinements + 1, e.fallback_used)
 end
