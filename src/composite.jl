@@ -28,7 +28,9 @@ LevinPiece(integral::LevinIntegral; order::Integer=16, max_refinements::Integer=
     QuadGKPiece(f, a, b; max_refinements=2, options...)
 
 Adaptive Gauss–Kronrod integration of `f` on `(a, b)`. A refinement reruns
-QuadGK with `rtol=0` and the piece's share of the global absolute budget.
+QuadGK with `rtol=0` and the absolute budget the other pieces leave it. `options`
+go to `QuadGK.quadgk` (e.g. `maxevals`, which bounds the cost of a tolerance that
+roundoff makes unreachable).
 """
 struct QuadGKPiece{F,T,O} <: IntegralPiece
     f::F
@@ -40,6 +42,11 @@ end
 
 QuadGKPiece(f, a::Real, b::Real; max_refinements::Integer=2, options...) =
     QuadGKPiece(f, promote(float(a), float(b))..., Int(max_refinements), NamedTuple(options))
+
+# Whether a piece's cost grows as its tolerance tightens. Fixed-cost pieces (Levin at given degrees)
+# are estimated first, and the adaptive ones share the part of `atol` they leave.
+adaptive(::IntegralPiece) = true
+adaptive(::LevinPiece) = false
 
 estimate(p::LevinPiece; rtol, atol) = levin_estimate(p.integral; order=p.order, rtol, atol)
 
@@ -63,7 +70,7 @@ end
 
 function refine(p::QuadGKPiece, e::QuadGKEstimate, budget; rtol, atol)
     e.refinements < p.max_refinements || return nothing
-    value, error = quadgk_checked(p; rtol=zero(rtol), atol=min(budget, e.tolerance))
+    value, error = quadgk_checked(p; rtol=zero(rtol), atol=budget)
     return QuadGKEstimate(value, Float64(error), local_tolerance(value, rtol, atol), e.refinements + 1)
 end
 
@@ -71,8 +78,10 @@ end
     CompositeEstimate
 
 Sum of the piece estimates. `error_estimate` adds the piece errors and is
-checked against `max(atol, rtol*|value|)` of the (possibly cancelling) total.
-Each entry of `pieces` is checked against its share of that budget.
+checked against `tolerance = max(atol, rtol*|value|)` of the (possibly cancelling)
+total. Each entry of `pieces` is checked against `max(tolerance/n, its error + (tolerance
+− error_estimate)/n)`: every piece passes when the total does, and otherwise the
+pieces above the equal share `tolerance/n` fail.
 """
 struct CompositeEstimate{V,P<:Tuple} <: IntegralEstimate
     value::V
@@ -84,25 +93,36 @@ end
 """
     integrate_composite(pieces; rtol=1e-8, atol=1e-12)
 
-Integrate adjacent pieces (a tuple of `IntegralPiece`s) under one global budget.
-Every piece starts with `rtol` and `atol/n`. While the summed error exceeds
-`max(atol, rtol*|total|)`, each piece whose error exceeds both its own
-tolerance and the per-piece budget `tolerance/n` is refined, until all are
-within budget or none can be refined further.
+Integrate adjacent pieces (a tuple of `IntegralPiece`s) under one global budget,
+split by need rather than equally:
+
+- Fixed-cost pieces (`LevinPiece`) are estimated first with `rtol` and `atol/n`.
+  Adaptive pieces (`QuadGKPiece`) then share what those leave of `atol` (never
+  less than `atol/n` each), so a cheap piece's unused share is not wasted.
+- While the summed error exceeds `tolerance = max(atol, rtol*|total|)`, each piece
+  above its equal share `tolerance/n` (or its own tolerance) is refined against
+  the budget the others leave, split among the refined pieces (never less than
+  `tolerance/n`), until the total is within tolerance or no piece can be refined.
 """
 function integrate_composite(pieces::Tuple{Vararg{IntegralPiece}}; rtol::Real=1e-8, atol::Real=1e-12)
     isfinite(rtol) && rtol >= 0 && isfinite(atol) && atol >= 0 ||
         throw(ArgumentError("rtol and atol must be finite and nonnegative."))
     n = length(pieces)
     piece_atol = atol / n
-    estimates = map(p -> estimate(p; rtol, atol=piece_atol), pieces)
+    fixed = map(p -> adaptive(p) ? nothing : estimate(p; rtol, atol=piece_atol), pieces)
+    left = atol - sum(e -> e === nothing ? 0.0 : e.error_estimate, fixed; init=0.0)
+    adaptive_atol = max(piece_atol, left / max(count(adaptive, pieces), 1))
+    estimates = map((p, e) -> e === nothing ? estimate(p; rtol, atol=adaptive_atol) : e, pieces, fixed)
     total(es) = (sum(e -> e.value, es), sum(e -> e.error_estimate, es))
     value, error = total(estimates)
     tolerance = local_tolerance(value, rtol, atol)
     while isfinite(tolerance) && error > tolerance && tolerance > 0
-        budget = tolerance / n
-        refined = map(pieces, estimates) do p, e
-            e.error_estimate > min(budget, e.tolerance) || return e
+        share = tolerance / n
+        over = map(e -> e.error_estimate > min(share, e.tolerance), estimates)
+        within = sum(e -> e.error_estimate, (e for (e, o) in zip(estimates, over) if !o); init=0.0)
+        budget = max(share, (tolerance - within) / count(over))
+        refined = map(pieces, estimates, over) do p, e, o
+            o || return e
             something(refine(p, e, budget; rtol, atol=piece_atol), e)
         end
         all(map(===, refined, estimates)) && break
@@ -110,7 +130,7 @@ function integrate_composite(pieces::Tuple{Vararg{IntegralPiece}}; rtol::Real=1e
         value, error = total(estimates)
         tolerance = local_tolerance(value, rtol, atol)
     end
-    budget = tolerance / n
-    final = map(e -> retolerance(e, min(e.tolerance, budget)), estimates)
+    slack = (tolerance - error) / n
+    final = map(e -> retolerance(e, max(tolerance / n, e.error_estimate + slack)), estimates)
     return CompositeEstimate(value, error, tolerance, final)
 end

@@ -11,6 +11,9 @@ Renamed from ChebyshevLevin to OscillatoryIntegrals (new UUID).
 - New composite integration (`LevinPiece`, `QuadGKPiece`, `integrate_composite`),
   moved from PlungeKerr's three-domain integrator; adds the QuadGK dependency.
 - Estimates share the `IntegralEstimate` interface; `tolerance_met(e)` is a function.
+- `integrate_composite` splits the budget by need: adaptive pieces (QuadGK) start with
+  what the fixed-cost Levin pieces leave of `atol`, and refinements get the budget the
+  other pieces leave. A piece passes whenever the total does.
 
 ## 0.1.0-alpha.1 (prepared; tag not published by this change)
 

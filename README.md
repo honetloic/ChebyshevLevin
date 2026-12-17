@@ -49,10 +49,12 @@ result = integrate_composite(pieces; rtol=1e-8, atol=1e-12)
 result.value, result.error_estimate, tolerance_met(result), result.pieces
 ```
 
-Each piece starts with `rtol` and `atol/n`. While the summed error exceeds
-`max(atol, rtol·|total|)`, pieces above their share of that budget are refined
-(up to `max_refinements` each; a Levin `fallback` formulation is tried once after
-that). New piece types implement `estimate(piece; rtol, atol)` and
+The budget is split by need. Levin pieces (fixed cost) start with `rtol` and
+`atol/n`; QuadGK pieces then share what they leave of `atol`. While the summed
+error exceeds `max(atol, rtol·|total|)`, pieces above their equal share are refined
+against the budget the others leave (up to `max_refinements` each; a Levin
+`fallback` formulation is tried once after that). Pass `maxevals` to a
+`QuadGKPiece` when roundoff may put its error floor above the budget. New piece types implement `estimate(piece; rtol, atol)` and
 `refine(piece, estimate, budget; rtol, atol)`.
 
 Error estimates compare two discretizations; they are diagnostics, not bounds.

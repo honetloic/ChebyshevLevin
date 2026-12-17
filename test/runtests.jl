@@ -72,4 +72,46 @@ ordinary(a, b) = LevinIntegral(LevinProblem(exp, (x -> im*ω, x -> 1.0), (a, b))
         @test rescued.pieces[3].fallback_used
         @test rescued.pieces[3].refinements == 0
     end
+
+    @testset "Composite budget split by need" begin
+        # An adaptive piece with prescribed errors that records the atol it is given.
+        struct Recorder <: IntegralPiece
+            errors::Vector{Float64}  # error of the first estimate, then of each refinement
+            atols::Vector{Float64}
+        end
+        Recorder(errors) = Recorder(errors, Float64[])
+        function OscillatoryIntegrals.estimate(p::Recorder; rtol, atol)
+            push!(p.atols, atol)
+            return QuadGKEstimate(0.0im, p.errors[1], atol, 0)
+        end
+        function OscillatoryIntegrals.refine(p::Recorder, e::QuadGKEstimate, budget; rtol, atol)
+            e.refinements + 1 < length(p.errors) || return nothing
+            push!(p.atols, budget)
+            return QuadGKEstimate(0.0im, p.errors[e.refinements + 2], budget, e.refinements + 1)
+        end
+        levin(a, b) = LevinPiece(ordinary(a, b); order=16)  # error ~1e-15, far below atol
+        atol = 1e-6
+
+        # The adaptive piece starts with what the Levin pieces leave, not atol/3.
+        r = Recorder([0.9atol])
+        c = integrate_composite((levin(0.0, 0.3), r, levin(0.7, 1.0)); rtol=0.0, atol)
+        levin_error = c.pieces[1].error_estimate + c.pieces[3].error_estimate
+        @test r.atols == [atol - levin_error]
+        @test tolerance_met(c) && all(tolerance_met, c.pieces)  # 0.9atol > atol/3 still passes
+
+        # A refinement gets the budget the pieces within their share leave.
+        r = Recorder([1.5atol, 0.5atol])
+        c = integrate_composite((levin(0.0, 0.3), r, levin(0.7, 1.0)); rtol=0.0, atol)
+        @test r.atols[2] == atol - levin_error
+        @test tolerance_met(c) && c.pieces[2].refinements == 1
+
+        # Never tighter than the equal share; a failing total flags the pieces above it.
+        r1, r2 = Recorder([0.6atol]), Recorder([0.6atol])
+        c = integrate_composite((r1, r2); rtol=0.0, atol)
+        @test r1.atols == r2.atols == [atol / 2]
+        @test !tolerance_met(c) && !any(tolerance_met, c.pieces)
+        ok, bad = Recorder([0.1atol]), Recorder([1.5atol])
+        c = integrate_composite((ok, bad); rtol=0.0, atol)
+        @test !tolerance_met(c) && tolerance_met(c.pieces[1]) && !tolerance_met(c.pieces[2])
+    end
 end
